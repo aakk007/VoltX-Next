@@ -937,6 +937,11 @@ public class AntForestV2 extends ModelTask {
      * <p>两者都拿不到时保留原值——覆盖是"定值"，不该把已有统计冲成 0。
      */
     private void syncTodayCollectedFromServer() {
+        // 组队版首页的 todayEnergySummary 是队伍口径：实测整个组队期间恒为「今日共获得0g」，
+        // 拿它覆盖会把个人今日收取冲成 0。组队优先开启时只用本地累加。
+        if (teamPriority.getValue()) {
+            return;
+        }
         if (System.currentTimeMillis() - lastServerSyncAt < SERVER_SYNC_MIN_INTERVAL_MS) {
             // 启动同步与收尾同步相隔几分钟，重复请求没有意义
             return;

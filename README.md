@@ -3,24 +3,24 @@
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![libxposed API 102](https://img.shields.io/badge/libxposed-API%20102-informational.svg)](https://github.com/libxposed/api)
 
-支付宝蚂蚁森林、庄园、新村、农场、海洋等玩法的 Xposed 模块，运行在 LSPosed / libxposed API 102 上。代码骨架派生自 `Sesame-Lovesky`，本分支继续维护；**2.0.18–2.0.31 的重点是把「限流、系统繁忙、不支持 RPC、风控验证」四类服务端应答改成接口级冷却并逐级升级，自动过验证、自动探测恢复，修掉模块自身回调代理崩溃造成的请求风暴，让验证只停命中接口、好友按能量成熟时间排期，并把今日能量改成实时口径、按本地累加保住当日数字。**
+支付宝蚂蚁森林、庄园、新村、农场、海洋等玩法的 Xposed 模块，运行在 LSPosed / libxposed API 102 上。代码骨架派生自 `Sesame-Lovesky`，本分支继续维护；**2.0.18–2.0.32 的重点是把「限流、系统繁忙、不支持 RPC、风控验证」四类服务端应答改成接口级冷却并逐级升级，自动过验证、自动探测恢复，修掉模块自身回调代理崩溃造成的请求风暴，让验证只停命中接口、好友按能量成熟时间排期，并把今日能量改成实时口径、按本地累加保住当日数字。**
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **2.0.31**（2026-12-12） |
+| 当前版本 | **2.0.32**（2026-12-12） |
 | applicationId | `voltx.xposed.quickenergy.next` |
 | namespace | `voltx.next` |
 | 模块入口 | `voltx.next.module.VoltXNextModule`（`META-INF/xposed/java_init.list`） |
 | 作用域 | `com.eg.android.AlipayGphone` |
 | 框架 | libxposed API 102（min/target 102、staticScope、exceptionMode=protective） |
 | SDK / 工具链 | compileSdk 37、minSdk 26、targetSdk 29；Gradle 9.4.1 / AGP 9.2.1 / Kotlin 2.4.20 / JDK 17 |
-| versionCode | 2000（高于原版 VoltX 1.3.3 的 132） |
+| versionCode | 2006（高于原版 VoltX 1.3.3 的 132） |
 | 更新记录 | [CHANGELOG.md](CHANGELOG.md) |
 | 文档索引 | [docs/README.md](docs/README.md) |
 
 > 与原版 VoltX 1.3.3 **不能互相覆盖**（签名不同），换包必须先卸载；与原版芝麻粒（`io.github.aw1y2z.sesame`）可共存安装，但**不要同时启用**，否则任务会重复执行。
 
-## 2.0.18–2.0.23：限流与风控处置
+## 2.0.18–2.0.32：限流与风控处置
 
 改造前这些应答都在逐次重试：一次 `1009` 会被新桥内部重试 3 次、外层 `ThrottleRetry` 再试 3 次，单次限流最多放大成 9 次请求，越重试越容易被继续限流，最终升级为验证弹窗。
 
@@ -39,7 +39,7 @@
 - 2.0.24 起风控拦截全自动恢复：验证限停期间每 5 分钟放行一次探测请求，成功即恢复任务；模块提示不再要求手动关闭。
 - 2.0.25 修掉回调代理自身崩溃：`BridgeCallback` 代理补上 `hashCode` / `equals` / `toString`，宿主把代理放进 Map 时不再抛 NPE；回调异常一律在代理内吞掉，不再打断宿主 RPC 链。现场同类 NPE 97 次、每次打断一次请求并触发重试。
 - 2.0.26 今日能量改用服务端权威口径且只升不降：主口径 `queryDynamicsIndex.todayEnergySummary.obtainTotal`，明细分页换标准参数做兜底；限流窗口服务端回 0g 不再覆盖本地；`Statistics.save()` 合并同日较大值，修复今日收取被旧副本冲成 0。
-- 2.0.28–2.0.31 排期可观测 + 今日能量口径：排期每批记录「服务端可收 / 无记录 / 到期 / 未到点」；校准改 `autoRefresh:true`；实测该接口与明细都不可信，改为只在高/等于本地时采用，明细只在冷启动校验一次。
+- 2.0.28–2.0.32 排期可观测 + 今日能量口径：排期每批记录「服务端可收 / 无记录 / 到期 / 未到点」；校准改 `autoRefresh:true`；定位到组队版 `obtainTotal` 恒为 0 是 13:50 冲账的根因，组队优先开启时直接跳过服务端校准，个人版仍按「只升不降」采用；明细只在冷启动校验一次。
 - 现场证据、处置矩阵与未验证项：[docs/2.0.23-验证弹窗自动接管.md](docs/2.0.23-验证弹窗自动接管.md)、[docs/2.0.22-验证态与限流升级.md](docs/2.0.22-验证态与限流升级.md)、[docs/2.0.21-接口级降频与风控处置.md](docs/2.0.21-接口级降频与风控处置.md)；前序版本：[docs/2.0.17-限流与风控处置.md](docs/2.0.17-限流与风控处置.md)。
 
 ## 功能作用
@@ -126,10 +126,10 @@ $env:ANDROID_HOME="D:\\Android\\Sdk"
 $env:PATH="D:\\Android\\gradle-9.4.1\\bin;$env:JAVA_HOME\\bin;$env:PATH"
 cd "D:\\DeepSeek Workspace\\Agent Project\\VoltX\\rebuild\\VoltX-Next"
 
-gradle.bat --no-daemon assembleNormalRelease -Pversion=2.0.23
+gradle.bat --no-daemon assembleNormalRelease -Pversion=2.0.32 "-PversionCode=2006"
 ```
 
-- 产物：`app/build/outputs/apk/normal/release/VoltX-Next-<abi>-2.0.23.apk`。
+- 产物：`app/build/outputs/apk/normal/release/VoltX-Next-<abi>-2.0.32.apk`。
 - `scripts/build-release.ps1` 会串起构建、签名、复制到 `dist/` 并写 `SHA256SUMS-<version>.txt`。
 - 签名：仅当 `keystore/keystore.properties` 存在时启用 release 签名，否则产出未签名包。仓库不含任何密钥、证书或口令；`keystore/`、`dist/`、`*.apk`、`local.properties`、日志目录都在 `.gitignore` 里。
 - Gradle Wrapper 的 `distributionUrl` 指向华为云镜像；要用官方源自行改 `gradle/wrapper/gradle-wrapper.properties`。
@@ -184,6 +184,7 @@ gradle.bat --no-daemon assembleNormalRelease -Pversion=2.0.23
 
 | 文档 | 内容 |
 | --- | --- |
+| [2.0.32 组队版口径与今日能量归零](docs/2.0.32-组队版口径.md) | 组队版 obtainTotal 恒 0g、13:50 覆盖 5524g 的时间线、三处开关回读、组队优先跳过校准 |
 | [2.0.31 今日能量口径与请求面](docs/2.0.31-今日能量口径与请求面.md) | 5.5K 的定量核对、服务端 0g 与明细均不可信的证据、只升不降与冷启动校验、四类报错处置 |
 | [2.0.27 限停范围与好友排期](docs/2.0.27-限停范围与好友排期.md) | 1009 连坐全局停 25 分钟的证据、接口级降频、好友按成熟时间排期、三轮耗时对照 |
 | [2.0.25 回调代理崩溃与请求风暴](docs/2.0.25-回调代理崩溃与请求风暴.md) | logcat 证据、代理 Object 方法缺失、断链与重试风暴修复 |
@@ -200,7 +201,7 @@ gradle.bat --no-daemon assembleNormalRelease -Pversion=2.0.23
 | [1.5.38 模块功能与设置手册](docs/1.5.38-模块功能与设置手册.md) | 每个模块常用设置的含义、建议值与首次推荐配置 |
 | [1.5.38 真机验证记录](docs/1.5.38-真机验证记录.md) | Mi 10 安装、芝麻粒任务、体育 5 个任务、自动加好友 1009 风控 |
 | [1.5.37 FPA 与 ABI 适配说明](docs/1.5.37-FPA与ABI适配说明.md) | 三个 ABI 包的选择与 FPA / Android 8.0 兼容矩阵 |
-| [历史版本文档索引](docs/README.md) | 1.4.0–2.0.23 各版本说明与专题文档 |
+| [历史版本文档索引](docs/README.md) | 1.4.0–2.0.32 各版本说明与专题文档 |
 
 文档由源码、构建日志与真机日志整理；与实现不一致时**以源码为准**。
 
