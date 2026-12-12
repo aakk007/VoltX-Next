@@ -1,0 +1,25 @@
+package voltx.next.model.task.readingDada;
+
+import voltx.next.hook.ApplicationHook;
+import voltx.next.util.StringUtil;
+
+/**
+ * @author Constanline
+ * @since 2023/08/22
+ */
+public class ReadingDadaRpcCall {
+    private static final String VERSION = "1";
+
+    public static String submitAnswer(String activityId, String outBizId, String questionId, String answer) {
+        return ApplicationHook.requestString("com.alipay.reading.game.dada.openDailyAnswer.submitAnswer",
+                "[{\"activityId\":\"" + StringUtil.escapeJson(activityId) + "\",\"answer\":\"" + StringUtil.escapeJson(answer) + "\",\"dadaVersion\":\"1.3.0\"," +
+                        (StringUtil.isEmpty(outBizId) ? "" : "\"outBizId\":\"" + StringUtil.escapeJson(outBizId) + "\",") +
+                        "\"questionId\":\"" + StringUtil.escapeJson(questionId) + "\",\"version\":" + VERSION + "}]");
+    }
+
+    public static String getQuestion(String activityId) {
+        return ApplicationHook.requestString("com.alipay.reading.game.dada.openDailyAnswer.getQuestion",
+                "[{\"activityId\":\"" + StringUtil.escapeJson(activityId) + "\",\"dadaVersion\":\"1.3.0\",\"version\":" + VERSION + "}]");
+    }
+
+}
