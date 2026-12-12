@@ -152,6 +152,21 @@ public class AntForestV2 extends ModelTask {
 
     private static final Map<String, Long> usingProps = new ConcurrentHashMap<>();
 
+    /**
+     * 好友下次值得访问的时间（毫秒）。取自该好友最近一次主页里最早成熟能量球的 produceTime；
+     * 主页没有任何待成熟能量时按 FRIEND_RECHECK_MS 兜底。
+     * <p>没有这张表时，每轮会把全部好友逐个 queryFriendHomePage 一遍：实机一轮 282 次主页请求只换来
+     * 12 次收取，既拖慢（每好友 1–2 秒）又白刷接口。
+     */
+    private static final Map<String, Long> FRIEND_NEXT_CHECK_AT = new ConcurrentHashMap<>();
+
+    /** 好友主页没有待成熟能量时的兜底重扫周期：服务端 canCollectEnergy 偶有旧值，靠它兜住 */
+    private static final long FRIEND_RECHECK_MS = 30 * 60_000L;
+
+    /** 好友排期落盘键：支付宝进程重启后仍生效，否则每次重启都要全量重扫一遍 */
+    private static final String KEY_FRIEND_NEXT = "forest.friendNextCheck";
+    private static volatile boolean friendNextLoaded;
+
     private static final Map<String, String> dressMap;
 
     static {
@@ -1490,12 +1505,129 @@ public class AntForestV2 extends ModelTask {
         try {
             JSONObject userHomeObject = queryFriendHome(userId);
             if (userHomeObject != null) {
+                recordFriendNextCheck(userId, userHomeObject);
                 return collectUserEnergy(userId, userHomeObject, getType);
             }
         } catch (Throwable t) {
             Log.printStackTrace(t);
         }
         return null;
+    }
+
+    /** 好友缓存键：多账号切换时不能串用 */
+    private String friendKey(String userId) {
+        String owner = selfId != null ? selfId : UserIdMap.getCurrentUid();
+        return owner + "#" + userId;
+    }
+
+    /**
+     * 记录好友下次值得访问的时间。等待中的能量球按最早 produceTime 排期，
+     * 成熟前 1.5 个检查周期内仍会照常进主页，蹲点任务不受影响。
+     */
+    private void recordFriendNextCheck(String userId, JSONObject userHomeObject) {
+        try {
+            long now = System.currentTimeMillis();
+            long next = Long.MAX_VALUE;
+            boolean hasAvailable = false;
+            JSONArray bubbles = userHomeObject.optJSONArray("bubbles");
+            if (bubbles != null) {
+                for (int i = 0; i < bubbles.length(); i++) {
+                    JSONObject bubble = bubbles.optJSONObject(i);
+                    if (bubble == null) {
+                        continue;
+                    }
+                    String status = bubble.optString("collectStatus");
+                    if ("AVAILABLE".equals(status)) {
+                        hasAvailable = true;
+                    } else if ("WAITING".equals(status)) {
+                        long produceTime = bubble.optLong("produceTime", 0);
+                        if (produceTime > now && produceTime < next) {
+                            next = produceTime;
+                        }
+                    }
+                }
+            }
+            if (hasAvailable || next == Long.MAX_VALUE) {
+                next = now + FRIEND_RECHECK_MS;
+            } else {
+                next += 5000L;
+            }
+            // 主页快照之后仍可能有新能量球冒出来，任何好友至少 30 分钟重扫一次，避免长期漏收
+            next = Math.min(next, now + FRIEND_RECHECK_MS);
+            if (FRIEND_NEXT_CHECK_AT.size() > 5000) {
+                FRIEND_NEXT_CHECK_AT.clear();
+            }
+            FRIEND_NEXT_CHECK_AT.put(friendKey(userId), next);
+        } catch (Throwable t) {
+            Log.i(TAG, "recordFriendNextCheck err: " + t);
+        }
+    }
+
+    /**
+     * 是否跳过本次好友主页查询。
+     * <p>两种情况必须访问：服务端榜单说现在就有可收/礼盒/复活；或缓存里的成熟时间已进入
+     * 1.5 个检查周期内（此时需要进主页建蹲点任务）。
+     */
+    private boolean shouldSkipFriend(String userId, JSONObject friendObject) {
+        if (friendObject.optBoolean("canCollectEnergy")
+                || friendObject.optInt("collectableBubbleCount", 0) > 0
+                || friendObject.optBoolean("canCollectGiftBox")
+                || (friendObject.optBoolean("canProtectBubble")
+                    && helpFriendCollectType.getValue() != HelpFriendCollectType.NONE)) {
+            return false;
+        }
+        Long next = FRIEND_NEXT_CHECK_AT.get(friendKey(userId));
+        if (next == null) {
+            return false;
+        }
+        // checkIntervalInt 是整轮执行间隔（本次配置 5 分钟），不是好友查询间隔；
+        // 夹在 1–15 分钟再乘 1.5，避免配置刻度异常时变成几十小时、整轮都不跳过。
+        long runInterval = Math.min(Math.max((long) checkIntervalInt, 60_000L), 15 * 60_000L);
+        return next - System.currentTimeMillis() > runInterval + runInterval / 2;
+    }
+
+    private void loadFriendNextChecks() {
+        if (friendNextLoaded) {
+            return;
+        }
+        friendNextLoaded = true;
+        try {
+            String raw = RuntimeInfo.getInstance().getString(KEY_FRIEND_NEXT);
+            if (raw == null || raw.isEmpty()) {
+                Log.record("好友排期：首次运行，暂无排期数据");
+                return;
+            }
+            JSONObject jo = new JSONObject(raw);
+            long now = System.currentTimeMillis();
+            Iterator<String> it = jo.keys();
+            while (it.hasNext()) {
+                String key = it.next();
+                long until = jo.optLong(key, 0L);
+                if (until > now) {
+                    FRIEND_NEXT_CHECK_AT.put(key, until);
+                }
+            }
+            Log.record("好友排期：已加载 " + FRIEND_NEXT_CHECK_AT.size() + " 条（执行间隔 "
+                    + (checkIntervalInt / 60_000L) + " 分钟）");
+        } catch (Throwable t) {
+            Log.i(TAG, "loadFriendNextChecks err: " + t);
+        }
+    }
+
+    private void persistFriendNextChecks() {
+        try {
+            long now = System.currentTimeMillis();
+            JSONObject jo = new JSONObject();
+            for (Map.Entry<String, Long> entry : FRIEND_NEXT_CHECK_AT.entrySet()) {
+                if (entry.getValue() != null && entry.getValue() > now) {
+                    jo.put(entry.getKey(), entry.getValue());
+                }
+            }
+            RuntimeInfo.getInstance().put(KEY_FRIEND_NEXT, jo.toString());
+            RuntimeInfo.getInstance().save();
+        } catch (Throwable t) {
+            Log.i(TAG, "persistFriendNextChecks err: " + t);
+        }
     }
 
     private JSONObject collectUserEnergy(String userId, JSONObject userHomeObject, String getType) {
@@ -1695,10 +1827,13 @@ public class AntForestV2 extends ModelTask {
             return;
         }
         try {
+            loadFriendNextChecks();
             JSONArray jaFriendRanking = friendsObject.optJSONArray("friendRanking");
             if (jaFriendRanking == null) {
                 return;
             }
+            int pageVisit = 0;
+            int pageSkip = 0;
             for (int i = 0, len = jaFriendRanking.length(); i < len; i++) {
                 try {
                     JSONObject friendObject = jaFriendRanking.getJSONObject(i);
@@ -1719,7 +1854,12 @@ public class AntForestV2 extends ModelTask {
                             }
                         }
                         if (collectEnergy) {
-                            userHomeObject = collectFriendEnergy(userId, getType);
+                            if (shouldSkipFriend(userId, friendObject)) {
+                                pageSkip++;
+                            } else {
+                                pageVisit++;
+                                userHomeObject = collectFriendEnergy(userId, getType);
+                            }
                         }
                     } else {
                         if (collectEnergy.getValue() && !dontCollectMap.contains(userId)) {
@@ -1732,8 +1872,14 @@ public class AntForestV2 extends ModelTask {
                                     collectEnergy = false;
                                 }
                             }
+                            // 无待成熟能量的好友不必每轮重查：按上次主页的成熟时间排期，到期再进
                             if (collectEnergy) {
-                                userHomeObject = collectFriendEnergy(userId, getType);
+                                if (shouldSkipFriend(userId, friendObject)) {
+                                    pageSkip++;
+                                } else {
+                                    pageVisit++;
+                                    userHomeObject = collectFriendEnergy(userId, getType);
+                                }
                             } /* else {
                   Log.i("不收取[" + UserIdMap.getNameById(userId) + "], userId=" + userId);
               }*/
@@ -1766,6 +1912,9 @@ public class AntForestV2 extends ModelTask {
                     Log.err(TAG, "collectFriendEnergy err:", t);
                 }
             }
+            Log.i(TAG, "好友排期：本批访问 " + pageVisit + "，跳过 " + pageSkip
+                    + "（执行间隔 " + (checkIntervalInt / 60_000L) + " 分钟）");
+            persistFriendNextChecks();
         } catch (Exception e) {
             Log.printStackTrace(e);
         }

@@ -5,8 +5,10 @@ import org.json.JSONArray;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
@@ -46,7 +48,11 @@ public final class ServerGuard {
     private static final String KEY_BODIES = "serverGuard.interfaceBody";
     private static final String KEY_STREAK = "serverGuard.interfaceStreak";
 
-    private static final long VERIFY_SUSPEND_MS = 30 * 60_000L;
+    /**
+     * 验证类只停命中接口。早先这里是全局限停 30 分钟：会员/保险任意一个活动接口要求验证，
+     * 森林收取也跟着停，能量到期没人收；实测 13:03–13:28 整段没收能量。
+     */
+    private static final long VERIFY_INTERFACE_MS = 10 * 60_000L;
     private static final long THROTTLE_SUSPEND_MS = 10 * 60_000L;
     private static final long THROTTLE_WINDOW_MS = 5 * 60_000L;
     private static final int THROTTLE_WINDOW_HITS = 3;
@@ -68,6 +74,18 @@ public final class ServerGuard {
     private static final int BODY_MAX_LEN = 4096;
     /** 400000040 冷却键里的「接口与调用方」分隔符；只用于拼接，不参与接口名 */
     private static final String SCOPE_MARK = "#scope#";
+
+    /**
+     * 收取主链路：全局限停期间照样放行。
+     * 一个会员/保险/运动接口被判风控，不应该把当天的森林收取整轮停掉。
+     * 这些接口自己的 1009/验证冷却仍然生效（blockedResponse 先拦）。
+     */
+    private static final Set<String> CORE_INTERFACES = new HashSet<>(Arrays.asList(
+            "alipay.antforest.forest.h5.queryHomePage",
+            "alipay.antforest.forest.h5.queryFriendHomePage",
+            "alipay.antforest.forest.h5.queryEnergyRanking",
+            "alipay.antforest.forest.h5.fillUserRobFlag",
+            "alipay.antmember.forest.h5.collectEnergy"));
 
     private static final long VERIFY_LOG_GAP_MS = 30 * 60_000L;
     private static final long THROTTLE_LOG_GAP_MS = 10 * 60_000L;
@@ -197,17 +215,18 @@ public final class ServerGuard {
         switch (kind) {
             case VERIFY: {
                 int level = incStreak(name);
-                long cool = escalate(VERIFY_SUSPEND_MS, level, VERIFY_COOLDOWN_MAX_MS);
+                // 只停这一个接口，不动全局：收能量、好友主页等主链路继续跑
+                long cool = escalate(VERIFY_INTERFACE_MS, level, VERIFY_COOLDOWN_MAX_MS);
                 coolInterface(name, now + cool, body);
                 VERIFY_KEYS.add(name);
-                if (suspend(now + cool, Kind.VERIFY)) {
-                    String tip = "⛔风控验证：服务端要求二次验证（" + name + "），已暂停全部任务至 "
-                            + time(now + cool) + "（" + (cool / 60_000L) + " 分钟，连续第 " + level
-                            + " 次），验证弹窗自动通过；后台每 5 分钟自动探测恢复";
+                if (shouldLog("verify:" + name, VERIFY_LOG_GAP_MS)) {
+                    String tip = "⛔风控验证：" + name + " 需要二次验证，该接口自动降频 "
+                            + (cool / 60_000L) + " 分钟（连续第 " + level
+                            + " 次），其他任务与收能量继续；验证弹窗自动处理，到期自动重试";
                     Log.record(tip);
                     Log.other(tip);
-                    NotificationUtil.updateStatusText("风控验证：自动处理中");
                 }
+                NotificationUtil.updateStatusText("风控验证：接口级降频，任务继续");
                 break;
             }
             case THROTTLE: {
@@ -290,13 +309,17 @@ public final class ServerGuard {
      * RPC 入口检查：全局限停期间直接结束本轮（由 ModelTask 收尾），避免继续刷接口。
      */
     public static void requireAvailable(String method) {
+        String name = method == null || method.isEmpty() ? "未知接口" : method;
+        // 收取主链路不受任何全局限停影响
+        if (CORE_INTERFACES.contains(name)) {
+            return;
+        }
         if (!isSuspended()) {
             return;
         }
         if (suspendKind == Kind.VERIFY && allowVerifyProbe()) {
             return;
         }
-        String name = method == null || method.isEmpty() ? "未知接口" : method;
         throw new TaskCancelledException(suspendTip() + "，跳过 " + name);
     }
 
@@ -697,9 +720,11 @@ public final class ServerGuard {
             try {
                 RuntimeInfo info = RuntimeInfo.getInstance();
                 long until = info.getLong(KEY_UNTIL, 0L);
-                if (until > System.currentTimeMillis()) {
+                Kind persisted = parseKind(info.getString(KEY_KIND));
+                // 旧版本把验证写成全局限停；现在验证只做接口级冷却，读到就丢弃，避免升级后继续停全局
+                if (until > System.currentTimeMillis() && persisted != Kind.VERIFY) {
                     suspendUntil = until;
-                    suspendKind = parseKind(info.getString(KEY_KIND));
+                    suspendKind = persisted;
                 }
             } catch (Throwable t) {
                 Log.i(TAG, "读取限停状态失败: " + t);

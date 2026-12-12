@@ -3,11 +3,11 @@
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![libxposed API 102](https://img.shields.io/badge/libxposed-API%20102-informational.svg)](https://github.com/libxposed/api)
 
-支付宝蚂蚁森林、庄园、新村、农场、海洋等玩法的 Xposed 模块，运行在 LSPosed / libxposed API 102 上。代码骨架派生自 `Sesame-Lovesky`，本分支继续维护；**2.0.18–2.0.25 的重点是把「限流、系统繁忙、不支持 RPC、风控验证」四类服务端应答改成接口级冷却并逐级升级，自动过验证、自动探测恢复，并修掉模块自身回调代理崩溃造成的请求风暴。**
+支付宝蚂蚁森林、庄园、新村、农场、海洋等玩法的 Xposed 模块，运行在 LSPosed / libxposed API 102 上。代码骨架派生自 `Sesame-Lovesky`，本分支继续维护；**2.0.18–2.0.27 的重点是把「限流、系统繁忙、不支持 RPC、风控验证」四类服务端应答改成接口级冷却并逐级升级，自动过验证、自动探测恢复，修掉模块自身回调代理崩溃造成的请求风暴，并让验证只停命中接口、好友按能量成熟时间排期。**
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **2.0.26**（2026-12-12） |
+| 当前版本 | **2.0.27**（2026-12-12） |
 | applicationId | `voltx.xposed.quickenergy.next` |
 | namespace | `voltx.next` |
 | 模块入口 | `voltx.next.module.VoltXNextModule`（`META-INF/xposed/java_init.list`） |
@@ -183,6 +183,7 @@ gradle.bat --no-daemon assembleNormalRelease -Pversion=2.0.23
 
 | 文档 | 内容 |
 | --- | --- |
+| [2.0.27 限停范围与好友排期](docs/2.0.27-限停范围与好友排期.md) | 1009 连坐全局停 25 分钟的证据、接口级降频、好友按成熟时间排期、三轮耗时对照 |
 | [2.0.25 回调代理崩溃与请求风暴](docs/2.0.25-回调代理崩溃与请求风暴.md) | logcat 证据、代理 Object 方法缺失、断链与重试风暴修复 |
 | [2.0.26 今日能量口径与统计覆盖](docs/2.0.26-今日能量口径与统计覆盖.md) | 服务端 0g 冲账证据、只升不降、同日合并、启动校准 |
 | [2.0.24 风控拦截全自动恢复](docs/2.0.24-风控拦截全自动恢复.md) | 验证限停 5 分钟自动探测、成功即恢复、模块提示不再要求手动 |
