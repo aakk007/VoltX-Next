@@ -70,6 +70,15 @@ public class AntForestRpcCall {
     public static String queryDynamicsIndex() {
         return ApplicationHook.requestString("alipay.antforest.forest.h5.queryDynamicsIndex", "[{\"autoRefresh" + "\":false,\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]");
     }
+
+    /**
+     * 动态首页；autoRefresh=true 时要求服务端实时计算。
+     * <p>校准尽量取实时值。注意实测该开关对本案账号都曾回「今日共获得 0g」，
+     * 调用方必须按「只升不降」处理，不能直接用返回值覆盖本地统计。
+     */
+    public static String queryDynamicsIndex(boolean autoRefresh) {
+        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryDynamicsIndex", "[{\"autoRefresh\":" + autoRefresh + ",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]");
+    }
     
     //{"periodType":"day","rankType":"robRank","source":"chInfo_ch_appcenter__chsub_9patch","version":"20221001"}被偷
     //{"periodType":"day","rankType":"energyRank","source":"chInfo_ch_appcenter__chsub_9patch","version":"20221001"}获取

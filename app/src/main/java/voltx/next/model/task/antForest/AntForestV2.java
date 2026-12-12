@@ -167,6 +167,12 @@ public class AntForestV2 extends ModelTask {
     private static final String KEY_FRIEND_NEXT = "forest.friendNextCheck";
     private static volatile boolean friendNextLoaded;
 
+    /** 本批排期决策计数：访问/跳过各自由什么触发，用于日志里解释「为什么这轮又全扫了」 */
+    private int slotForced;
+    private int slotNoEntry;
+    private int slotDue;
+    private int slotSkipped;
+
     private static final Map<String, String> dressMap;
 
     static {
@@ -920,6 +926,10 @@ public class AntForestV2 extends ModelTask {
     private static volatile long lastServerSyncAt = 0;
     private static final long SERVER_SYNC_MIN_INTERVAL_MS = 5 * 60 * 1000L;
 
+    /** 上次翻能量明细做交叉校验的时间：动态首页不可信时才有必要，30 分钟一次足够 */
+    private static volatile long lastRecordSyncAt = 0;
+    private static final long RECORD_SYNC_MIN_INTERVAL_MS = 30 * 60 * 1000L;
+
     /**
      * 用服务端权威值**覆盖**今日收取能量，取代逐点累加的口径。
      * <p>首选动态首页 {@code todayEnergySummary.obtainTotal}——客户端「今日获得能量」就是它，
@@ -934,6 +944,12 @@ public class AntForestV2 extends ModelTask {
         if (applyServerTodayCollected(queryTodayObtainTotal(), "动态首页")) {
             return;
         }
+        // 服务端汇总低/不可用时：本地已有值就直接保留。
+        // 实测该账号的明细分页只回浇水等支出记录，交叉校验拿不到可信总数，
+        // 再翻下去只是每轮多打两次请求；因此只有本地为 0（冷启动）时才尝试一次。
+        if (Statistics.getData(Statistics.TimeType.DAY, Statistics.DataType.COLLECTED) > 0) {
+            return;
+        }
         syncTodayCollectedFromRecords();
     }
 
@@ -944,7 +960,8 @@ public class AntForestV2 extends ModelTask {
      */
     private int queryTodayObtainTotal() {
         try {
-            JSONObject jo = new JSONObject(AntForestRpcCall.queryDynamicsIndex());
+            // 校准尽量取实时值；实测该接口对本案账号都曾回 0，下面按「只升不降」处理
+            JSONObject jo = new JSONObject(AntForestRpcCall.queryDynamicsIndex(true));
             JSONObject body = jo.optJSONObject("resData");
             if (body == null) {
                 body = jo;
@@ -996,6 +1013,11 @@ public class AntForestV2 extends ModelTask {
      * 一旦遇到早于今日起点的记录即可停止（更早的必定更旧）。
      */
     private void syncTodayCollectedFromRecords() {
+        // 动态首页长期回 0 时，每 5 分钟翻一遍明细分页纯属浪费请求；本地已有值就 30 分钟校验一次
+        if (Statistics.getData(Statistics.TimeType.DAY, Statistics.DataType.COLLECTED) > 0
+                && System.currentTimeMillis() - lastRecordSyncAt < RECORD_SYNC_MIN_INTERVAL_MS) {
+            return;
+        }
         try {
             Calendar todayStart = Calendar.getInstance();
             todayStart.set(Calendar.HOUR_OF_DAY, 0);
@@ -1036,7 +1058,9 @@ public class AntForestV2 extends ModelTask {
                         sampleHint = "首条" + StringUtil.truncate(record.toString(), 180);
                     }
                     long bizDate = record.optLong("bizDate", 0);
-                    if (bizDate < todayStartMillis) {
+                    // bizDate 缺失(0) 不能当成「更早」：实测首条浇水记录之外的条目会缺这个字段，
+                    // 旧判断直接 break，导致一条正数都扫不到、兜底永远失败
+                    if (bizDate > 0 && bizDate < todayStartMillis) {
                         // 已翻过今日边界：更早的记录不必再看
                         reachedOlder = true;
                         break;
@@ -1067,6 +1091,7 @@ public class AntForestV2 extends ModelTask {
                 Log.record("能量明细⚠️未解析到今日记录[" + sampleHint + "]#今日统计保持原值");
                 return;
             }
+            lastRecordSyncAt = System.currentTimeMillis();
             applyServerTodayCollected(todayTotal, "明细");
         } catch (Throwable t) {
             Log.err(TAG, "syncTodayCollectedFromRecords err:", t);
@@ -1574,16 +1599,27 @@ public class AntForestV2 extends ModelTask {
                 || friendObject.optBoolean("canCollectGiftBox")
                 || (friendObject.optBoolean("canProtectBubble")
                     && helpFriendCollectType.getValue() != HelpFriendCollectType.NONE)) {
+            slotForced++;
             return false;
         }
-        Long next = FRIEND_NEXT_CHECK_AT.get(friendKey(userId));
+        String key = friendKey(userId);
+        Long next = FRIEND_NEXT_CHECK_AT.get(key);
         if (next == null) {
+            if (slotNoEntry++ == 0) {
+                // 只在每批第一条记样本：排期表为空或 key 口径不一致时，一眼能看出来
+                Log.i(TAG, "排期无记录: " + key + "，表内 " + FRIEND_NEXT_CHECK_AT.size() + " 条");
+            }
             return false;
         }
         // checkIntervalInt 是整轮执行间隔（本次配置 5 分钟），不是好友查询间隔；
         // 夹在 1–15 分钟再乘 1.5，避免配置刻度异常时变成几十小时、整轮都不跳过。
         long runInterval = Math.min(Math.max((long) checkIntervalInt, 60_000L), 15 * 60_000L);
-        return next - System.currentTimeMillis() > runInterval + runInterval / 2;
+        if (next - System.currentTimeMillis() > runInterval + runInterval / 2) {
+            slotSkipped++;
+            return true;
+        }
+        slotDue++;
+        return false;
     }
 
     private void loadFriendNextChecks() {
@@ -1832,6 +1868,10 @@ public class AntForestV2 extends ModelTask {
             if (jaFriendRanking == null) {
                 return;
             }
+            slotForced = 0;
+            slotNoEntry = 0;
+            slotDue = 0;
+            slotSkipped = 0;
             int pageVisit = 0;
             int pageSkip = 0;
             for (int i = 0, len = jaFriendRanking.length(); i < len; i++) {
@@ -1913,7 +1953,9 @@ public class AntForestV2 extends ModelTask {
                 }
             }
             Log.i(TAG, "好友排期：本批访问 " + pageVisit + "，跳过 " + pageSkip
-                    + "（执行间隔 " + (checkIntervalInt / 60_000L) + " 分钟）");
+                    + "（服务端可收 " + slotForced + "，无记录 " + slotNoEntry + "，到期 "
+                    + slotDue + "，未到点 " + slotSkipped + "；表内 "
+                    + FRIEND_NEXT_CHECK_AT.size() + " 条，间隔 " + (checkIntervalInt / 60_000L) + " 分钟）");
             persistFriendNextChecks();
         } catch (Exception e) {
             Log.printStackTrace(e);
