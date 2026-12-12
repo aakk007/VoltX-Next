@@ -320,6 +320,7 @@ public class Statistics {
             Log.i(TAG, "用户为空，统计保存跳过");
             return;
         }
+        mergeDiskDayCollected(uid);
         if (updateDay(nowCalendar)) {
             Log.system(TAG, "重置 statistics.json");
         }
@@ -328,6 +329,29 @@ public class Statistics {
             Log.debug(TAG + ", 保存 statistics.json");
         }
         FileUtil.write2File(JsonUtil.toFormatJsonString(INSTANCE), FileUtil.getStatisticsFile(uid));
+    }
+
+    /**
+     * 落盘前先合并盘上**同一天**的「今日收取」较大值。
+     * <p>模块可能在不同进程各持一份统计：收集进程累加后落盘，主进程随后拿自己的旧副本
+     * 覆盖，今日收取就被冲成 0（实测：今日浇水/助力正常累加，收取一直是 0）。
+     * 这里只比较同一天的日维度，跨天由 {@link #updateDayOf(Calendar)} 归零，不会串日。
+     */
+    private static void mergeDiskDayCollected(String uid) {
+        try {
+            File file = FileUtil.getStatisticsFile(uid);
+            if (!file.exists()) {
+                return;
+            }
+            Statistics disk = new Statistics();
+            JsonUtil.copyMapper().readerForUpdating(disk).readValue(FileUtil.readFromFile(file));
+            disk.updateDayOf(Calendar.getInstance());
+            if (disk.day.collected > INSTANCE.day.collected) {
+                setDayCollectedFromServer(disk.day.collected);
+            }
+        } catch (Throwable t) {
+            Log.i(TAG, "合并磁盘统计失败：" + t);
+        }
     }
     
     public static Boolean updateDay(Calendar nowCalendar) {

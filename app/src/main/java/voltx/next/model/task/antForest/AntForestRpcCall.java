@@ -174,7 +174,7 @@ public class AntForestRpcCall {
      */
     public static String pagingQueryEnergyRecord(long nextId, int pageSize) {
         String args = "[{\"nextId\":" + nextId + ",\"pageSize\":" + pageSize
-                + ",\"source\":\"monopoly\",\"version\":\"20220926\"}]";
+                + ",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]";
         return ApplicationHook.requestString("alipay.antmember.forest.h5.pagingQueryEnergyRecord", args);
     }
 

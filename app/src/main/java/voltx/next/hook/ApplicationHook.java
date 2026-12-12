@@ -1111,12 +1111,16 @@ public class ApplicationHook extends XposedModule {
                 // 启动即同步今日收取能量（必须等 rpcBridge 与模型 boot 完成后）
                 new Thread(() -> {
                     try {
-                        if (Model.hasModel(AntForestV2.class)) {
-                            AntForestV2 forest = Model.getModel(AntForestV2.class);
-                            if (forest != null) {
-                                forest.syncTodayCollectedAtStartup();
-                            }
+                        // 模型由 initAllModel 装配，启动线程可能抢在装配前：最多等 60 秒再校准
+                        for (int i = 0; i < 20 && !Model.hasModel(AntForestV2.class); i++) {
+                            Thread.sleep(3000);
                         }
+                        AntForestV2 forest = Model.getModel(AntForestV2.class);
+                        if (forest == null) {
+                            Log.record("启动校准跳过：森林模型未就绪");
+                            return;
+                        }
+                        forest.syncTodayCollectedAtStartup();
                     } catch (Throwable t) {
                         Log.err(TAG, "startup energy sync err:", t);
                     }

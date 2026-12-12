@@ -901,13 +901,86 @@ public class AntForestV2 extends ModelTask {
         syncTodayCollectedFromServer();
     }
 
+    /** 上次从服务端校准的时间：一轮里启动同步与收尾同步只发一次请求 */
+    private static volatile long lastServerSyncAt = 0;
+    private static final long SERVER_SYNC_MIN_INTERVAL_MS = 5 * 60 * 1000L;
+
     /**
-     * 用服务端能量明细**覆盖**今日收取能量，取代逐点累加的口径。
-     * <p>只统计**今日 0 点之后**的记录：{@code nextId} 是时间戳游标，从 0 开始倒序翻页，
-     * 一旦遇到早于今日起点的记录即可停止（更早的必定更旧）。
-     * <p>拉取失败或解析不到记录时保留原值——覆盖是"定值"，不该把已有统计冲成 0。
+     * 用服务端权威值**覆盖**今日收取能量，取代逐点累加的口径。
+     * <p>首选动态首页 {@code todayEnergySummary.obtainTotal}——客户端「今日获得能量」就是它，
+     * 字段稳定、一条请求即可拿到；失败再退回能量明细分页。
+     * <p>两者都拿不到时保留原值——覆盖是"定值"，不该把已有统计冲成 0。
      */
     private void syncTodayCollectedFromServer() {
+        if (System.currentTimeMillis() - lastServerSyncAt < SERVER_SYNC_MIN_INTERVAL_MS) {
+            // 启动同步与收尾同步相隔几分钟，重复请求没有意义
+            return;
+        }
+        if (applyServerTodayCollected(queryTodayObtainTotal(), "动态首页")) {
+            return;
+        }
+        syncTodayCollectedFromRecords();
+    }
+
+    /**
+     * 读动态首页的「今日获得能量」。
+     *
+     * @return 服务端值；字段缺失或接口失败返回 -1
+     */
+    private int queryTodayObtainTotal() {
+        try {
+            JSONObject jo = new JSONObject(AntForestRpcCall.queryDynamicsIndex());
+            JSONObject body = jo.optJSONObject("resData");
+            if (body == null) {
+                body = jo;
+            }
+            JSONObject summary = body.optJSONObject("todayEnergySummary");
+            if (summary == null) {
+                Log.record("今日能量⚠️动态首页无 todayEnergySummary[" + TaskAlternative.describe(jo) + "]#改用能量明细");
+                return -1;
+            }
+            return summary.has("obtainTotal") ? summary.optInt("obtainTotal", -1) : -1;
+        } catch (Throwable t) {
+            Log.err(TAG, "queryTodayObtainTotal err:", t);
+            return -1;
+        }
+    }
+
+    /**
+     * 覆盖今日统计；{@code todayTotal < 0} 视为无效值不动统计。
+     *
+     * @return 是否拿到有效值
+     */
+    private boolean applyServerTodayCollected(int todayTotal, String source) {
+        if (todayTotal < 0) {
+            return false;
+        }
+        int before = Statistics.getData(Statistics.TimeType.DAY, Statistics.DataType.COLLECTED);
+        if (todayTotal < before) {
+            // 限流/风控窗口里服务端会把今日值回成 0 或旧值（实测 13:56 本地 36g、服务端 0g）。
+            // 今日计数只升不降：宁可与客户端差一点，也不能把已经收到的能量抹掉。
+            Log.i(TAG, "今日能量校准跳过：" + source + " " + todayTotal + "g 低于本地 " + before + "g");
+            return false;
+        }
+        int delta = Statistics.setDayCollectedFromServer(todayTotal);
+        // 只有真的拿到值才记时间：接口失败要让下一轮还能重试
+        lastServerSyncAt = System.currentTimeMillis();
+        if (delta == 0) {
+            Log.i(TAG, "今日能量校准：" + source + " " + todayTotal + "g，本地一致");
+            return true;
+        }
+        Statistics.save();
+        Log.forest("今日能量⚡️[按服务端" + source + "校准]#今日" + todayTotal + "g"
+                + (delta > 0 ? "#补记" + delta : "#修正" + delta) + "g");
+        return true;
+    }
+
+    /**
+     * 兜底口径：翻能量明细分页累加今日进账。
+     * <p>只统计**今日 0 点之后**的记录：{@code nextId} 是时间戳游标，从 0 开始倒序翻页，
+     * 一旦遇到早于今日起点的记录即可停止（更早的必定更旧）。
+     */
+    private void syncTodayCollectedFromRecords() {
         try {
             Calendar todayStart = Calendar.getInstance();
             todayStart.set(Calendar.HOUR_OF_DAY, 0);
@@ -920,6 +993,7 @@ public class AntForestV2 extends ModelTask {
             int todayTotal = 0;
             int scanned = 0;
             boolean reachedOlder = false;
+            String sampleHint = "首条未取得";
             for (int page = 0; page < ENERGY_RECORD_MAX_PAGES; page++) {
                 JSONObject jo = new JSONObject(AntForestRpcCall.pagingQueryEnergyRecord(nextId, ENERGY_RECORD_PAGE_SIZE));
                 // 响应层级随调用通道而异：内置抓包里明细挂在 resData 下，而模块 requestString
@@ -941,6 +1015,10 @@ public class AntForestV2 extends ModelTask {
                     JSONObject record = records.optJSONObject(i);
                     if (record == null) {
                         continue;
+                    }
+                    if ("首条未取得".equals(sampleHint)) {
+                        // 扫不到今日记录时把首条字段名带进日志，接口改版能一眼看出
+                        sampleHint = "首条" + StringUtil.truncate(record.toString(), 180);
                     }
                     long bizDate = record.optLong("bizDate", 0);
                     if (bizDate < todayStartMillis) {
@@ -971,17 +1049,12 @@ public class AntForestV2 extends ModelTask {
 
             // 一条都没扫到（接口改版/字段变动）时不能覆盖：否则会把已有统计冲成 0
             if (scanned == 0) {
-                Log.record("能量明细⚠️未解析到任何记录#今日统计保持原值");
+                Log.record("能量明细⚠️未解析到今日记录[" + sampleHint + "]#今日统计保持原值");
                 return;
             }
-            int delta = Statistics.setDayCollectedFromServer(todayTotal);
-            if (delta != 0) {
-                Statistics.save();
-                Log.forest("今日能量⚡️[按服务端明细校准]#今日" + todayTotal + "g"
-                        + (delta > 0 ? "#补记" + delta : "#修正" + delta) + "g");
-            }
+            applyServerTodayCollected(todayTotal, "明细");
         } catch (Throwable t) {
-            Log.err(TAG, "syncTodayCollectedFromServer err:", t);
+            Log.err(TAG, "syncTodayCollectedFromRecords err:", t);
         }
     }
 
@@ -1011,11 +1084,20 @@ public class AntForestV2 extends ModelTask {
                 return;
             }
             if (!jo.has("todayEnergySummary")) {
-                return;
+                // 部分通道把业务体包在 resData 下，两处都取
+                JSONObject resData = jo.optJSONObject("resData");
+                if (resData == null || !resData.has("todayEnergySummary")) {
+                    return;
+                }
+                jo = resData;
             }
             JSONObject todayEnergySummary = jo.getJSONObject("todayEnergySummary");
             int obtainTotal = todayEnergySummary.optInt("obtainTotal", 0);
             int robbedTotal = todayEnergySummary.optInt("robbedTotal", 0);
+            // 本轮已经有服务端权威值：直接校准，不再额外发请求
+            if (todayEnergySummary.has("obtainTotal")) {
+                applyServerTodayCollected(obtainTotal, "动态首页");
+            }
 
             //获取能量日榜top
             jo = new JSONObject(AntForestRpcCall.queryTopEnergyRanking("energyRank", "day"));
