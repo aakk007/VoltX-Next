@@ -81,11 +81,20 @@
 
 查看架构：`adb shell getprop ro.product.cpu.abi`。被拆分出的三个包使用同一签名，可互相覆盖安装，升级不清配置。
 
+当前最新版 **2.0.32** 直链（[全部 Release](https://github.com/aakk007/VoltX-Next/releases/latest)）：
+
+| ABI | 直链 |
+| --- | --- |
+| arm64-v8a | [VoltX-Next-arm64-v8a-2.0.32.apk](https://github.com/aakk007/VoltX-Next/releases/download/v2.0.32/VoltX-Next-arm64-v8a-2.0.32.apk) |
+| armeabi-v7a | [VoltX-Next-armeabi-v7a-2.0.32.apk](https://github.com/aakk007/VoltX-Next/releases/download/v2.0.32/VoltX-Next-armeabi-v7a-2.0.32.apk) |
+| universal | [VoltX-Next-universal-2.0.32.apk](https://github.com/aakk007/VoltX-Next/releases/download/v2.0.32/VoltX-Next-universal-2.0.32.apk) |
+| 校验 | [SHA256SUMS-2.0.32.txt](https://github.com/aakk007/VoltX-Next/releases/download/v2.0.32/SHA256SUMS-2.0.32.txt) |
+
 FPA 3.8 自身要求 Android 11（API 30）及以上，模块本身最低 Android 8.0（API 26）；Android 8.x 设备请用 LSPatch / NPatch。详见 [FPA 与 ABI 适配说明](docs/1.5.37-FPA与ABI适配说明.md)。
 
 ### 2. 安装步骤
 
-1. 从本仓库 Releases 下载对应 ABI 的 APK；仓库暂无 Release 时按「构建」一节自行出包。
+1. 从 [Releases](https://github.com/aakk007/VoltX-Next/releases/latest) 下载对应 ABI 的 APK；也可按「构建」一节自行出包。
 2. 安装后打开 LSPosed → 模块 → 启用「VoltX-Next」→ **作用域勾选支付宝** → 保存。
 3. 强制停止支付宝（`adb shell am force-stop com.eg.android.AlipayGphone`，或在系统应用信息里停止），再打开支付宝。
 4. 打开 VoltX-Next 应用，在设置页授予「所有文件访问」。未授予时功能仍可用，只是配置与日志落在媒体目录。
