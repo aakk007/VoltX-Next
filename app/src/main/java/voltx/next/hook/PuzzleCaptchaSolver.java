@@ -28,6 +28,7 @@ import java.util.concurrent.Executors;
 import voltx.next.util.FeatureFlagStore;
 import voltx.next.util.Log;
 import voltx.next.util.RandomUtil;
+import voltx.next.util.ServerGuard;
 
 /**
  * 自动处理「对准图片」的拼图滑块验证码（H5 WebView 渲染）。
@@ -627,6 +628,7 @@ public final class PuzzleCaptchaSolver {
                     awaitWindowClosed(web, downRejected ? 800L : 6000L, () -> {
                         handling = false;
                         ATTEMPTS.remove(web); // 验证成功：尝试次数归零
+                        ServerGuard.onVerifySolved();
                         Log.record("拼图验证✅成功（拖动后验证窗口已关闭）");
                         commitHistory(pending); // 记录成功位移，并保存补齐缺口的完整图
                         cleanupNoSlider(); // 验证结束：只留包含验证码的截图

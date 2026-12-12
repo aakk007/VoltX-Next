@@ -147,8 +147,6 @@ public final class PuzzleCaptchaHook {
     private static final Map<Object, Boolean> sManualNeededReported =
             Collections.synchronizedMap(new WeakHashMap<>());
 
-    /** 冷却期提示只弹一次，避免验证弹窗反复出现时连续 Toast。 */
-    private static volatile boolean sSuspendedTipShown;
     /** 已处理过的弹窗，避免 show() 与 Dialog.onStart 重复处理。 */
     private static final Map<Object, Boolean> sShowHandled =
             Collections.synchronizedMap(new WeakHashMap<>());
@@ -234,10 +232,6 @@ public final class PuzzleCaptchaHook {
                 if (!FeatureFlagStore.isSlideCaptchaEnabled()) {
                     return;
                 }
-                // 服务端已要求验证/限流冷却中：不再预处理，弹窗留给用户手动完成
-                if (ServerGuard.isSuspended()) {
-                    return;
-                }
                 Object dialog = param.thisObject;
                 Map<?, ?> map = readMapField(dialog);
                 if (map == null) {
@@ -272,15 +266,6 @@ public final class PuzzleCaptchaHook {
         if (dialog == null) {
             return;
         }
-        if (ServerGuard.isSuspended()) {
-            if (!sSuspendedTipShown) {
-                sSuspendedTipShown = true;
-                Log.record("风控验证⏸️冷却中，验证弹窗保留给手动完成（不再自动过验证）");
-                Toast.show("风控冷却中，请手动完成验证", true);
-            }
-            return;
-        }
-        sSuspendedTipShown = false;
         // show()/Dialog.onStart 可能对同一个弹窗多次回调，这里只处理一次。
         if (sShowHandled.put(dialog, Boolean.TRUE) != null) {
             return;
@@ -1584,9 +1569,6 @@ public final class PuzzleCaptchaHook {
         if (dialog == null || view == null) {
             return false;
         }
-        if (ServerGuard.isSuspended()) {
-            return false;
-        }
         Integer attempts = sDirectSubmitAttempts.get(dialog);
         int count = attempts == null ? 0 : attempts;
         if (count >= MAX_DIRECT_SUBMIT_ATTEMPTS) {
@@ -1620,15 +1602,18 @@ public final class PuzzleCaptchaHook {
         }
         if (poll >= SLIDER_READY_MAX_POLLS) {
             sDirectSubmitScheduled.remove(dialog);
-            if (!showing) {
-                Log.i(TAG, "验证弹窗始终未显示，放弃自动提交（等待 "
-                        + (poll * SLIDER_READY_POLL_INTERVAL_MS) + "ms）");
+            // isShowing() 在部分版本上要晚于视图布局才置位，只按视图本身是否可用判断。
+            boolean usable = view != null && view.isAttachedToWindow() && view.isShown()
+                    && view.getWidth() > 0 && view.getHeight() > 0;
+            if (!usable) {
+                Log.i(TAG, "验证视图始终不可用（弹窗显示=" + showing + "），转拼图手势方案");
+                if (!armPuzzle(dialog, view, "视图不可用")) {
+                    reportManualNeeded(dialog, "视图不可用");
+                }
                 return;
             }
-            // 超时后仅在视图已有宽高时按现状提交，避免彻底放弃自动验证。
-            boolean usable = view.getWidth() > 0 && view.getHeight() > 0;
-            Log.error(TAG, "等待验证视图就绪超时" + (usable ? "，按当前状态提交" : "，放弃自动提交"));
-            if (usable && markSubmitted(dialog)) {
+            Log.error(TAG, "等待验证视图就绪超时，按当前状态提交（弹窗显示=" + showing + "）");
+            if (markSubmitted(dialog)) {
                 tryDirectSubmit(dialog, view);
             }
             return;
@@ -1680,6 +1665,10 @@ public final class PuzzleCaptchaHook {
         if (success && sSuccessReported.put(dialog, Boolean.TRUE) != null) {
             Log.i(TAG, "该弹窗已提示过验证成功，忽略重复回执");
             return;
+        }
+        if (success) {
+            // 自动/手动过验证成功后立刻解除验证冷却，任务不用再等到冷却到期
+            ServerGuard.onVerifySolved();
         }
         showResultToast(success);
     }

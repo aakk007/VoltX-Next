@@ -3,11 +3,11 @@
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![libxposed API 102](https://img.shields.io/badge/libxposed-API%20102-informational.svg)](https://github.com/libxposed/api)
 
-支付宝蚂蚁森林、庄园、新村、农场、海洋等玩法的 Xposed 模块，运行在 LSPosed / libxposed API 102 上。代码骨架派生自 `Sesame-Lovesky`，本分支继续维护；**2.0.18–2.0.22 的重点是把「限流、系统繁忙、不支持 RPC、风控验证」四类服务端应答改成接口级冷却并逐级升级，而不是逐次重试。**
+支付宝蚂蚁森林、庄园、新村、农场、海洋等玩法的 Xposed 模块，运行在 LSPosed / libxposed API 102 上。代码骨架派生自 `Sesame-Lovesky`，本分支继续维护；**2.0.18–2.0.23 的重点是把「限流、系统繁忙、不支持 RPC、风控验证」四类服务端应答改成接口级冷却并逐级升级，验证弹窗出现即自动过、过了立刻恢复任务。**
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **2.0.22**（2026-12-12） |
+| 当前版本 | **2.0.23**（2026-12-12） |
 | applicationId | `voltx.xposed.quickenergy.next` |
 | namespace | `voltx.next` |
 | 模块入口 | `voltx.next.module.VoltXNextModule`（`META-INF/xposed/java_init.list`） |
@@ -20,7 +20,7 @@
 
 > 与原版 VoltX 1.3.3 **不能互相覆盖**（签名不同），换包必须先卸载；与原版芝麻粒（`io.github.aw1y2z.sesame`）可共存安装，但**不要同时启用**，否则任务会重复执行。
 
-## 2.0.18–2.0.22：限流与风控处置
+## 2.0.18–2.0.23：限流与风控处置
 
 改造前这些应答都在逐次重试：一次 `1009` 会被新桥内部重试 3 次、外层 `ThrottleRetry` 再试 3 次，单次限流最多放大成 9 次请求，越重试越容易被继续限流，最终升级为验证弹窗。
 
@@ -29,13 +29,14 @@
 | `1009` 人气太旺 / 请稍后再试 | THROTTLE | 该接口 | 5 分钟 | 只退避 1 次；5 分钟内累计 3 次 → 全局暂停 10 分钟 |
 | `102` 系统繁忙 / 服务器开小差 | BUSY | 该接口 | 30 分钟 | 不重试 |
 | `400000040`、`3D26` 不支持 rpc 调用 | UNSUPPORTED | 接口 + `source` + `requestType` | 12 小时 | 不重试，任务循环命中即跳出 |
-| 请进行验证 / 风险 / 访问被拒绝 | VERIFY | 该接口 + 全局 | 30 分钟 | 不重试，验证弹窗留给手动完成 |
+| 请进行验证 / 风险 / 访问被拒绝 | VERIFY | 该接口 + 全局 | 30 分钟起逐级翻倍 | **自动过验证**（字段直提 → 拼图手势），成功即解除冷却；识别不了才提示手动 |
 
 - 冷却表持久化在 `runtimeInfo.json` 的 `serverGuard.interfaceCooldown`，触发冷却的原始应答存 `serverGuard.interfaceBody`；上限 200 条，进程重启仍生效。
 - 冷却期桥**回放触发冷却的那次应答**，不返回 `null`：全仓约 600 处 `new JSONObject(...)` 不会因冷却抛栈，调用方沿用原有失败分支。
 - `400000040` 按「接口 + 调用方」冷却而不是按方法名：同一 `finishTask` 的 `ANTFARM_ORCHARD` 可用、`antorchard` / `AST` / `ANTFOCEAN` 被拒，按方法名冷却会误封可用场景（实机 11:01 已复现）。
 - 2.0.22 起冷却逐级升级：同一接口连续命中 1009 按 5 → 10 → 20 → 40 → 80 → 120 分钟翻倍；验证态按 30 → 60 → 120 → 240 分钟翻倍；接口成功应答即清零。补上 `error 48 当前网络不可用`（只停该接口 1 分钟）。
-- 现场证据、处置矩阵与未验证项：[docs/2.0.22-验证态与限流升级.md](docs/2.0.22-验证态与限流升级.md)、[docs/2.0.21-接口级降频与风控处置.md](docs/2.0.21-接口级降频与风控处置.md)；前序版本：[docs/2.0.17-限流与风控处置.md](docs/2.0.17-限流与风控处置.md)。
+- 2.0.23 起验证弹窗自动接管：去掉「等待验证时不再自动过验证」的三处短路，滑块/拼图过了立即解除验证冷却；识别不了的结构才提示手动。
+- 现场证据、处置矩阵与未验证项：[docs/2.0.23-验证弹窗自动接管.md](docs/2.0.23-验证弹窗自动接管.md)、[docs/2.0.22-验证态与限流升级.md](docs/2.0.22-验证态与限流升级.md)、[docs/2.0.21-接口级降频与风控处置.md](docs/2.0.21-接口级降频与风控处置.md)；前序版本：[docs/2.0.17-限流与风控处置.md](docs/2.0.17-限流与风控处置.md)。
 
 ## 功能作用
 
@@ -108,7 +109,7 @@ FPA 3.8 自身要求 Android 11（API 30）及以上，模块本身最低 Androi
 | `1009 人气太旺` | 设备/账号级限流 | 等冷却：单接口 5 分钟，5 分钟内 3 次会全局暂停 10 分钟；不要手动反复点 |
 | `102 系统繁忙` | 服务端繁忙 | 该接口冷却 30 分钟，期间不再发请求 |
 | `400000040` / `3D26 不支持 rpc 调用` | 该接口只能由活动页内调用 | 已按调用方冷却 12 小时，不再刷失败 JSON；未完成的任务需手动进活动页 |
-| `请进行验证` / 风险提示 | 需要人工过验证 | 全局冷却 30 分钟，弹窗手动完成；模块不再自动过验证 |
+| `请进行验证` / 风险提示 | 服务端要求验证 | 弹窗出现即自动过（滑块/拼图），过了立刻恢复；只有识别不了的结构才需要手动 |
 | 日志里出现「⏸接口冷却」 | 命中冷却，本次不发请求 | 正常降频行为，不是故障 |
 
 ## 构建
@@ -121,10 +122,10 @@ $env:ANDROID_HOME="D:\\Android\\Sdk"
 $env:PATH="D:\\Android\\gradle-9.4.1\\bin;$env:JAVA_HOME\\bin;$env:PATH"
 cd "D:\\DeepSeek Workspace\\Agent Project\\VoltX\\rebuild\\VoltX-Next"
 
-gradle.bat --no-daemon assembleNormalRelease -Pversion=2.0.22
+gradle.bat --no-daemon assembleNormalRelease -Pversion=2.0.23
 ```
 
-- 产物：`app/build/outputs/apk/normal/release/VoltX-Next-<abi>-2.0.22.apk`。
+- 产物：`app/build/outputs/apk/normal/release/VoltX-Next-<abi>-2.0.23.apk`。
 - `scripts/build-release.ps1` 会串起构建、签名、复制到 `dist/` 并写 `SHA256SUMS-<version>.txt`。
 - 签名：仅当 `keystore/keystore.properties` 存在时启用 release 签名，否则产出未签名包。仓库不含任何密钥、证书或口令；`keystore/`、`dist/`、`*.apk`、`local.properties`、日志目录都在 `.gitignore` 里。
 - Gradle Wrapper 的 `distributionUrl` 指向华为云镜像；要用官方源自行改 `gradle/wrapper/gradle-wrapper.properties`。
@@ -179,6 +180,7 @@ gradle.bat --no-daemon assembleNormalRelease -Pversion=2.0.22
 
 | 文档 | 内容 |
 | --- | --- |
+| [2.0.23 验证弹窗自动接管](docs/2.0.23-验证弹窗自动接管.md) | 验证弹窗自动过滑块、成功后立即解除冷却、视图就绪判定修正 |
 | [2.0.22 验证态与限流升级](docs/2.0.22-验证态与限流升级.md) | 07:30 验证态现场证据、冷却逐级升级、error 48 归类、连击计数持久化 |
 | [2.0.21 接口级降频与风控处置](docs/2.0.21-接口级降频与风控处置.md) | 日志证据、四类应答的处置矩阵、冷却期应答回放、按调用方冷却、实机验证 |
 | [2.0.17 限流与风控处置](docs/2.0.17-限流与风控处置.md) | 分类统计、全局限停、重试次数收敛、限停期跳过检查不重登录 |
@@ -189,7 +191,7 @@ gradle.bat --no-daemon assembleNormalRelease -Pversion=2.0.22
 | [1.5.38 模块功能与设置手册](docs/1.5.38-模块功能与设置手册.md) | 每个模块常用设置的含义、建议值与首次推荐配置 |
 | [1.5.38 真机验证记录](docs/1.5.38-真机验证记录.md) | Mi 10 安装、芝麻粒任务、体育 5 个任务、自动加好友 1009 风控 |
 | [1.5.37 FPA 与 ABI 适配说明](docs/1.5.37-FPA与ABI适配说明.md) | 三个 ABI 包的选择与 FPA / Android 8.0 兼容矩阵 |
-| [历史版本文档索引](docs/README.md) | 1.4.0–2.0.22 各版本说明与专题文档 |
+| [历史版本文档索引](docs/README.md) | 1.4.0–2.0.23 各版本说明与专题文档 |
 
 文档由源码、构建日志与真机日志整理；与实现不一致时**以源码为准**。
 

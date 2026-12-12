@@ -10,6 +10,7 @@ import java.util.Deque;
 import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import voltx.next.data.RuntimeInfo;
@@ -85,6 +86,8 @@ public final class ServerGuard {
     private static final Map<String, Long> INTERFACE_UNTIL = new ConcurrentHashMap<>();
     /** 接口名 -> 连续命中次数；失败一次加一，接口成功应答后清零 */
     private static final Map<String, Integer> INTERFACE_STREAK = new ConcurrentHashMap<>();
+    /** 由验证态触发的冷却键；验证通过后只清这些，1009/102/400000040 的冷却保持不动 */
+    private static final Set<String> VERIFY_KEYS = ConcurrentHashMap.newKeySet();
     /** 冷却键 -> 触发冷却的那次应答；冷却期原样回放，调用方按原有失败分支处理，不抛异常 */
     private static final Map<String, String> INTERFACE_BODY = new ConcurrentHashMap<>();
     private static volatile boolean interfaceLoaded;
@@ -186,6 +189,7 @@ public final class ServerGuard {
                 int level = incStreak(name);
                 long cool = escalate(VERIFY_SUSPEND_MS, level, VERIFY_COOLDOWN_MAX_MS);
                 coolInterface(name, now + cool, body);
+                VERIFY_KEYS.add(name);
                 if (suspend(now + cool, Kind.VERIFY)) {
                     String tip = "⛔风控验证：服务端要求二次验证（" + name + "），已暂停全部任务至 "
                             + time(now + cool) + "（" + (cool / 60_000L) + " 分钟，连续第 " + level
@@ -573,6 +577,37 @@ public final class ServerGuard {
     public static boolean isSuspended() {
         loadPersisted();
         return System.currentTimeMillis() < suspendUntil;
+    }
+
+    /**
+     * 验证通过：清掉验证类冷却与全局限停，让任务立刻恢复。
+     * <p>自动过滑块（拼图/字段直提）成功后由验证钩子调用；只清验证造成的冷却，
+     * 1009 限流、102 繁忙、400000040 的冷却继续保留，避免验证一过就立刻回撞。
+     */
+    public static void onVerifySolved() {
+        loadPersistedInterfaces();
+        boolean changed = false;
+        synchronized (THROTTLE_HITS) {
+            THROTTLE_HITS.clear();
+        }
+        synchronized (ServerGuard.class) {
+            for (String key : VERIFY_KEYS.toArray(new String[0])) {
+                changed = INTERFACE_UNTIL.remove(key) != null || changed;
+                INTERFACE_BODY.remove(key);
+                INTERFACE_STREAK.remove(key);
+            }
+            VERIFY_KEYS.clear();
+            if (suspendKind == Kind.VERIFY) {
+                suspendUntil = 0L;
+                suspendKind = Kind.NONE;
+                persist(0L, Kind.NONE);
+            }
+            if (changed) {
+                persistInterfaces();
+            }
+        }
+        Log.record("✅验证已通过：解除验证冷却，任务继续");
+        NotificationUtil.updateStatusText("验证已通过，任务继续");
     }
 
     public static Kind suspendKind() {
