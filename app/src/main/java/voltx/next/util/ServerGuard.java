@@ -36,13 +36,14 @@ public final class ServerGuard {
     private static final String TAG = ServerGuard.class.getSimpleName();
 
     public enum Kind {
-        NONE, THROTTLE, VERIFY, BUSY, UNSUPPORTED
+        NONE, THROTTLE, VERIFY, BUSY, UNSUPPORTED, NETWORK
     }
 
     private static final String KEY_UNTIL = "serverGuard.suspendUntil";
     private static final String KEY_KIND = "serverGuard.suspendKind";
     private static final String KEY_INTERFACES = "serverGuard.interfaceCooldown";
     private static final String KEY_BODIES = "serverGuard.interfaceBody";
+    private static final String KEY_STREAK = "serverGuard.interfaceStreak";
 
     private static final long VERIFY_SUSPEND_MS = 30 * 60_000L;
     private static final long THROTTLE_SUSPEND_MS = 10 * 60_000L;
@@ -51,9 +52,15 @@ public final class ServerGuard {
 
     /** 接口级冷却：命中一次就停这个接口，其他接口照常，避免整轮任务被一个接口拖停 */
     private static final long THROTTLE_COOLDOWN_MS = 5 * 60_000L;
+    private static final long THROTTLE_COOLDOWN_MAX_MS = 120 * 60_000L;
     private static final long BUSY_COOLDOWN_MS = 30 * 60_000L;
     private static final long UNSUPPORTED_COOLDOWN_MS = 12 * 3600_000L;
+    /** 验证态连续命中逐级翻倍，封顶 4 小时（验证只能人工过，重试只会继续被拦） */
+    private static final long VERIFY_COOLDOWN_MAX_MS = 4 * 3600_000L;
+    /** error 48 / 当前网络不可用：只停该接口 1 分钟，不参与升级，避免真断网被当成风控 */
+    private static final long NETWORK_COOLDOWN_MS = 60_000L;
     private static final int INTERFACE_MAP_LIMIT = 200;
+    private static final int STREAK_LIMIT = 200;
     /** 回放应答的最大长度；超长的列表类应答不缓存，改用同类最小应答 */
     private static final int BODY_MAX_LEN = 4096;
     /** 400000040 冷却键里的「接口与调用方」分隔符；只用于拼接，不参与接口名 */
@@ -63,6 +70,7 @@ public final class ServerGuard {
     private static final long THROTTLE_LOG_GAP_MS = 10 * 60_000L;
     private static final long BUSY_LOG_GAP_MS = 30 * 60_000L;
     private static final long UNSUPPORTED_LOG_GAP_MS = 12 * 3600_000L;
+    private static final long NETWORK_LOG_GAP_MS = 10 * 60_000L;
     private static final long BLOCK_LOG_GAP_MS = 10 * 60_000L;
 
     /** key -> 上次打印时间；用于同类日志去重 */
@@ -75,6 +83,8 @@ public final class ServerGuard {
     private static volatile boolean suspendLoaded;
     /** 接口名 -> 冷却截止时间；与全局限停分开持久化 */
     private static final Map<String, Long> INTERFACE_UNTIL = new ConcurrentHashMap<>();
+    /** 接口名 -> 连续命中次数；失败一次加一，接口成功应答后清零 */
+    private static final Map<String, Integer> INTERFACE_STREAK = new ConcurrentHashMap<>();
     /** 冷却键 -> 触发冷却的那次应答；冷却期原样回放，调用方按原有失败分支处理，不抛异常 */
     private static final Map<String, String> INTERFACE_BODY = new ConcurrentHashMap<>();
     private static volatile boolean interfaceLoaded;
@@ -114,6 +124,10 @@ public final class ServerGuard {
         if ("102".equals(resultCode) || text.contains("系统繁忙")
                 || text.contains("服务器正在开小差") || text.contains("系统出错")) {
             return Kind.BUSY;
+        }
+        // 48「当前网络不可用」既可能是真断网，也可能是服务端断流；只做 1 分钟短冷却，不算风控
+        if (jo.optInt("error", 0) == 48 || text.contains("当前网络不可用")) {
+            return Kind.NETWORK;
         }
         if (jo.optInt("error", 0) == 1009 || "1009".equals(code) || "1009".equals(resultCode)
                 || text.contains("人气太旺") || text.contains("请稍后再试")) {
@@ -158,24 +172,34 @@ public final class ServerGuard {
     public static void onResponse(String method, String requestData, JSONObject jo) {
         Kind kind = classify(jo);
         if (kind == Kind.NONE) {
+            if (isSuccess(jo)) {
+                // 接口恢复：清掉它的冷却与连击，下次再失败从基础时长重新算
+                clearInterface(method);
+            }
             return;
         }
         long now = System.currentTimeMillis();
         String name = method == null || method.isEmpty() ? "未知接口" : method;
         String body = jo == null ? null : jo.toString();
         switch (kind) {
-            case VERIFY:
-                coolInterface(name, now + VERIFY_SUSPEND_MS, body);
-                if (suspend(now + VERIFY_SUSPEND_MS, Kind.VERIFY)) {
+            case VERIFY: {
+                int level = incStreak(name);
+                long cool = escalate(VERIFY_SUSPEND_MS, level, VERIFY_COOLDOWN_MAX_MS);
+                coolInterface(name, now + cool, body);
+                if (suspend(now + cool, Kind.VERIFY)) {
                     String tip = "⛔风控验证：服务端要求二次验证（" + name + "），已暂停全部任务至 "
-                            + time(now + VERIFY_SUSPEND_MS) + "，请在支付宝手动完成验证";
+                            + time(now + cool) + "（" + (cool / 60_000L) + " 分钟，连续第 " + level
+                            + " 次），请在支付宝手动完成验证";
                     Log.record(tip);
                     Log.other(tip);
                     NotificationUtil.updateStatusText("风控验证：已暂停任务，请手动完成验证");
                 }
                 break;
+            }
             case THROTTLE: {
-                coolInterface(name, now + THROTTLE_COOLDOWN_MS, body);
+                int level = incStreak(name);
+                long cool = escalate(THROTTLE_COOLDOWN_MS, level, THROTTLE_COOLDOWN_MAX_MS);
+                coolInterface(name, now + cool, body);
                 int hits;
                 synchronized (THROTTLE_HITS) {
                     THROTTLE_HITS.addLast(now);
@@ -192,8 +216,8 @@ public final class ServerGuard {
                     Log.other(tip);
                 }
                 if (shouldLog("throttle:" + name, THROTTLE_LOG_GAP_MS)) {
-                    Log.record("⏳服务端限流：" + name + "（接口冷却 " + THROTTLE_COOLDOWN_MS / 60_000
-                            + " 分钟，期间不再请求）");
+                    Log.record("⏳服务端限流：" + name + "（接口冷却 " + (cool / 60_000L)
+                            + " 分钟，连续第 " + level + " 次命中，期间不再请求）");
                 }
                 break;
             }
@@ -216,6 +240,12 @@ public final class ServerGuard {
                 }
                 break;
             }
+            case NETWORK:
+                coolInterface(name, now + NETWORK_COOLDOWN_MS, body);
+                if (shouldLog("network:" + name, NETWORK_LOG_GAP_MS)) {
+                    Log.record("📴网络不可用（error 48）：" + name + "（该接口停 1 分钟，不影响其它接口）");
+                }
+                break;
             default:
                 break;
         }
@@ -306,6 +336,9 @@ public final class ServerGuard {
 
     /** 没缓存到原应答时的同类最小应答，保证调用方仍走既有的失败分支。 */
     private static String defaultBody(long remainMs) {
+        if (remainMs <= 2 * 60_000L) {
+            return "{\"success\":false,\"error\":48,\"errorMessage\":\"当前网络不可用，请稍后重试\"}";
+        }
         if (remainMs > 6 * 3600_000L) {
             return "{\"success\":false,\"code\":\"400000040\",\"desc\":\"不支持rpc调用\"}";
         }
@@ -369,6 +402,72 @@ public final class ServerGuard {
         }
     }
 
+    /** 应答是否成功：三套字段任一声明成功即可。 */
+    private static boolean isSuccess(JSONObject jo) {
+        if (jo == null) {
+            return false;
+        }
+        return jo.optBoolean("success", false) || jo.optBoolean("isSuccess", false)
+                || "SUCCESS".equals(jo.optString("memo")) || "SUCCESS".equals(jo.optString("resultCode"));
+    }
+
+    /** 连续命中次数：失败一次加一，用于把冷却时长逐级翻倍；接口成功应答后清零。 */
+    private static int incStreak(String key) {
+        String name = normalize(key);
+        synchronized (ServerGuard.class) {
+            Integer prev = INTERFACE_STREAK.get(name);
+            int level = prev == null ? 1 : prev + 1;
+            INTERFACE_STREAK.put(name, level);
+            if (INTERFACE_STREAK.size() > STREAK_LIMIT) {
+                pruneStreak();
+            }
+            persistInterfaces();
+            return level;
+        }
+    }
+
+    /** base 翻倍 level-1 次，封顶 max。 */
+    private static long escalate(long base, int level, long max) {
+        long value = base;
+        for (int i = 1; i < level && value < max; i++) {
+            value = value * 2;
+        }
+        return Math.min(value, max);
+    }
+
+    /** 接口恢复：清掉冷却、缓存应答与连击计数。 */
+    private static void clearInterface(String method) {
+        String name = normalize(method);
+        synchronized (ServerGuard.class) {
+            boolean changed = INTERFACE_UNTIL.remove(name) != null;
+            changed = INTERFACE_BODY.remove(name) != null || changed;
+            changed = INTERFACE_STREAK.remove(name) != null || changed;
+            for (Iterator<Map.Entry<String, Long>> it = INTERFACE_UNTIL.entrySet().iterator(); it.hasNext(); ) {
+                Map.Entry<String, Long> entry = it.next();
+                if (entry.getKey().startsWith(name + SCOPE_MARK)) {
+                    INTERFACE_BODY.remove(entry.getKey());
+                    INTERFACE_STREAK.remove(entry.getKey());
+                    it.remove();
+                    changed = true;
+                }
+            }
+            if (changed) {
+                persistInterfaces();
+            }
+        }
+    }
+
+    private static void pruneStreak() {
+        long now = System.currentTimeMillis();
+        for (Iterator<Map.Entry<String, Integer>> it = INTERFACE_STREAK.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<String, Integer> entry = it.next();
+            Long until = INTERFACE_UNTIL.get(entry.getKey());
+            if (until == null || until <= now) {
+                it.remove();
+            }
+        }
+    }
+
     private static void pruneInterfaces() {
         if (INTERFACE_UNTIL.size() <= INTERFACE_MAP_LIMIT) {
             return;
@@ -421,6 +520,18 @@ public final class ServerGuard {
                         }
                     }
                 }
+                String rawStreak = RuntimeInfo.getInstance().getString(KEY_STREAK);
+                if (rawStreak != null && !rawStreak.isEmpty()) {
+                    JSONObject streak = new JSONObject(rawStreak);
+                    Iterator<String> sit = streak.keys();
+                    while (sit.hasNext()) {
+                        String key = sit.next();
+                        int level = streak.optInt(key, 0);
+                        if (level > 0) {
+                            INTERFACE_STREAK.put(key, level);
+                        }
+                    }
+                }
             } catch (Throwable t) {
                 Log.i(TAG, "读取接口冷却失败: " + t);
             }
@@ -443,6 +554,13 @@ public final class ServerGuard {
             }
             RuntimeInfo.getInstance().put(KEY_INTERFACES, jo.toString());
             RuntimeInfo.getInstance().put(KEY_BODIES, bodies.toString());
+            JSONObject streak = new JSONObject();
+            for (Map.Entry<String, Integer> entry : INTERFACE_STREAK.entrySet()) {
+                if (entry.getValue() != null && entry.getValue() > 0) {
+                    streak.put(entry.getKey(), entry.getValue());
+                }
+            }
+            RuntimeInfo.getInstance().put(KEY_STREAK, streak.toString());
         } catch (Throwable t) {
             Log.i(TAG, "写入接口冷却失败: " + t);
         }
@@ -546,6 +664,8 @@ public final class ServerGuard {
                 return BUSY_LOG_GAP_MS;
             case UNSUPPORTED:
                 return UNSUPPORTED_LOG_GAP_MS;
+            case NETWORK:
+                return NETWORK_LOG_GAP_MS;
             default:
                 return 60_000L;
         }
