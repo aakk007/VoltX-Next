@@ -62,6 +62,8 @@ public final class ServerGuard {
     private static final long NETWORK_COOLDOWN_MS = 60_000L;
     private static final int INTERFACE_MAP_LIMIT = 200;
     private static final int STREAK_LIMIT = 200;
+    /** 验证限停期间每 5 分钟放行一次真实探测，成功即恢复任务，不必等人 */
+    private static final long VERIFY_PROBE_INTERVAL_MS = 5 * 60_000L;
     /** 回放应答的最大长度；超长的列表类应答不缓存，改用同类最小应答 */
     private static final int BODY_MAX_LEN = 4096;
     /** 400000040 冷却键里的「接口与调用方」分隔符；只用于拼接，不参与接口名 */
@@ -88,6 +90,8 @@ public final class ServerGuard {
     private static final Map<String, Integer> INTERFACE_STREAK = new ConcurrentHashMap<>();
     /** 由验证态触发的冷却键；验证通过后只清这些，1009/102/400000040 的冷却保持不动 */
     private static final Set<String> VERIFY_KEYS = ConcurrentHashMap.newKeySet();
+    /** 下一次允许探测的时间；只对验证限停生效 */
+    private static volatile long verifyProbeAt;
     /** 冷却键 -> 触发冷却的那次应答；冷却期原样回放，调用方按原有失败分支处理，不抛异常 */
     private static final Map<String, String> INTERFACE_BODY = new ConcurrentHashMap<>();
     private static volatile boolean interfaceLoaded;
@@ -176,6 +180,12 @@ public final class ServerGuard {
         Kind kind = classify(jo);
         if (kind == Kind.NONE) {
             if (isSuccess(jo)) {
+                // 探测请求成功：验证已解除，立刻恢复任务，不用等人
+                if (suspendKind == Kind.VERIFY) {
+                    clearVerifySuspend();
+                    Log.record("✅验证已解除（接口恢复正常），任务继续");
+                    NotificationUtil.updateStatusText("验证已解除，任务继续");
+                }
                 // 接口恢复：清掉它的冷却与连击，下次再失败从基础时长重新算
                 clearInterface(method);
             }
@@ -193,10 +203,10 @@ public final class ServerGuard {
                 if (suspend(now + cool, Kind.VERIFY)) {
                     String tip = "⛔风控验证：服务端要求二次验证（" + name + "），已暂停全部任务至 "
                             + time(now + cool) + "（" + (cool / 60_000L) + " 分钟，连续第 " + level
-                            + " 次），请在支付宝手动完成验证";
+                            + " 次），验证弹窗自动通过；后台每 5 分钟自动探测恢复";
                     Log.record(tip);
                     Log.other(tip);
-                    NotificationUtil.updateStatusText("风控验证：已暂停任务，请手动完成验证");
+                    NotificationUtil.updateStatusText("风控验证：自动处理中");
                 }
                 break;
             }
@@ -283,6 +293,9 @@ public final class ServerGuard {
         if (!isSuspended()) {
             return;
         }
+        if (suspendKind == Kind.VERIFY && allowVerifyProbe()) {
+            return;
+        }
         String name = method == null || method.isEmpty() ? "未知接口" : method;
         throw new TaskCancelledException(suspendTip() + "，跳过 " + name);
     }
@@ -307,6 +320,10 @@ public final class ServerGuard {
      * @return 冷却中返回应答字符串；未冷却返回 null
      */
     public static String blockedResponse(String method, String requestData) {
+        // 验证限停期间能被放行的只有探测请求，不能被接口冷却回放挡回去
+        if (suspendKind == Kind.VERIFY && System.currentTimeMillis() < suspendUntil) {
+            return null;
+        }
         String name = normalize(method);
         loadPersistedInterfaces();
         long now = System.currentTimeMillis();
@@ -597,17 +614,40 @@ public final class ServerGuard {
                 INTERFACE_STREAK.remove(key);
             }
             VERIFY_KEYS.clear();
-            if (suspendKind == Kind.VERIFY) {
-                suspendUntil = 0L;
-                suspendKind = Kind.NONE;
-                persist(0L, Kind.NONE);
-            }
-            if (changed) {
-                persistInterfaces();
-            }
+            verifyProbeAt = 0L;
+        }
+        clearVerifySuspend();
+        if (changed) {
+            persistInterfaces();
         }
         Log.record("✅验证已通过：解除验证冷却，任务继续");
         NotificationUtil.updateStatusText("验证已通过，任务继续");
+    }
+
+    /** 只解除验证限停，不动接口冷却与连击；验证通过或探测成功时调用。 */
+    private static void clearVerifySuspend() {
+        synchronized (ServerGuard.class) {
+            if (suspendKind != Kind.VERIFY) {
+                return;
+            }
+            suspendUntil = 0L;
+            suspendKind = Kind.NONE;
+            verifyProbeAt = 0L;
+            persist(0L, Kind.NONE);
+        }
+    }
+
+    /** 验证限停期间每 5 分钟放行一次探测；放行的请求会绕过接口冷却。 */
+    private static boolean allowVerifyProbe() {
+        long now = System.currentTimeMillis();
+        synchronized (ServerGuard.class) {
+            if (now < verifyProbeAt) {
+                return false;
+            }
+            verifyProbeAt = now + VERIFY_PROBE_INTERVAL_MS;
+            Log.record("🔎验证限停中：放行一次探测请求，成功即恢复任务");
+            return true;
+        }
     }
 
     public static Kind suspendKind() {

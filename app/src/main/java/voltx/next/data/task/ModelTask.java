@@ -93,10 +93,10 @@ public abstract class ModelTask extends Model {
                 return;
             }
             String tip = "⚠️风控提示：模块[" + name + "]收到风险/验证响应（" + reason
-                    + "），" + ServerGuard.suspendTip() + "，请在支付宝手动完成验证";
+                    + "），" + ServerGuard.suspendTip() + "；验证弹窗自动处理，后台每 5 分钟自动探测恢复，无需手动关闭模块";
             Log.record(tip);
             Log.other(tip);
-            NotificationUtil.updateStatusText("风控验证：请手动完成验证");
+            NotificationUtil.updateStatusText("风控验证：自动处理中");
         } catch (Throwable t) {
             Log.err("ModelTask", "disableCurrentModelOnRisk err:", t);
         }
