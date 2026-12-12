@@ -107,6 +107,25 @@ public class NewRpcBridge implements RpcBridge {
         loader = null;
     }
 
+    /**
+     * 代理回调的 Object 方法：宿主的 RPC 拦截链会把回调代理放进 ConcurrentHashMap，
+     * 从而调用 hashCode()（此时 args 为 null）。原实现直接读 args.length 抛 NPE，
+     * 整次 RPC 失败并被重试，是「系统繁忙/不支持 rpc/人气太旺」成串出现的直接原因之一。
+     */
+    private static Object proxyObjectMethod(Object proxy, Method method, Object[] args) {
+        String name = method.getName();
+        if ("hashCode".equals(name)) {
+            return System.identityHashCode(proxy);
+        }
+        if ("equals".equals(name)) {
+            return proxy == (args == null || args.length == 0 ? null : args[0]);
+        }
+        if ("toString".equals(name)) {
+            return "VoltXRpcCallback@" + Integer.toHexString(System.identityHashCode(proxy));
+        }
+        return null;
+    }
+
     public String requestString(RpcEntity rpcEntity, int tryCount, int retryInterval) {
         RpcEntity resRpcEntity = requestObject(rpcEntity, tryCount, retryInterval);
         if (resRpcEntity != null) {
@@ -135,6 +154,9 @@ public class NewRpcBridge implements RpcBridge {
                     Proxy.newProxyInstance(loader, bridgeCallbackClazzArray, new InvocationHandler() {
                         @Override
                         public Object invoke(Object proxy, Method innerMethod, Object[] args) {
+                            if (innerMethod.getDeclaringClass() == Object.class) {
+                                return proxyObjectMethod(proxy, innerMethod, args);
+                            }
                             if (args != null && args.length == 1 && "sendJSONResponse".equals(innerMethod.getName())) {
                                 try {
                                     result[0] = (String) XHelpers.callMethod(args[0], "toJSONString");
@@ -183,6 +205,9 @@ public class NewRpcBridge implements RpcBridge {
                             newRpcInstance, method, false, false, "json", parseObjectMethod.invoke(null, "{\"__apiCallStartTime\":" + System.currentTimeMillis() + ",\"apiCallLink\":\"XRiverNotFound\",\"execEngine\":\"XRiver\",\"operationType\":\"" + method + "\",\"requestData\":" + data + (relation == null ? "" : ",\"relationLocal\":" + relation) + "}"), "", null, true, false, 0, false, "", null, null, null, Proxy.newProxyInstance(loader, bridgeCallbackClazzArray, new InvocationHandler() {
                                 @Override
                                 public Object invoke(Object proxy, Method innerMethod, Object[] args) {
+                                    if (innerMethod.getDeclaringClass() == Object.class) {
+                                        return proxyObjectMethod(proxy, innerMethod, args);
+                                    }
                                     if (args.length == 1 && "sendJSONResponse".equals(innerMethod.getName())) {
                                         try {
                                             Object obj = args[0];
@@ -196,7 +221,7 @@ public class NewRpcBridge implements RpcBridge {
                                                 rpcEntity.setError();
                                                 Log.error("new rpc response | id: " + rpcEntity.hashCode() + " | method: " + rpcEntity.getRequestMethod() + " args: " + rpcEntity.getRequestData() + " | data: " + rpcEntity.getResponseString());
                                             }
-                                        } catch (Exception e) {
+                                        } catch (Throwable e) {
                                             rpcEntity.setError();
                                             Log.error("new rpc response | id: " + id + " | method: " + method + " err:");
                                             Log.printStackTrace(e);
@@ -296,6 +321,9 @@ public class NewRpcBridge implements RpcBridge {
                                 newRpcInstance, method, false, false, "json", parseObjectMethod.invoke(null, "{\"__apiCallStartTime\":" + System.currentTimeMillis() + ",\"apiCallLink\":\"XRiverNotFound\",\"execEngine\":\"XRiver\",\"operationType\":\"" + method + "\",\"requestData\":" + args + "}"), "", null, true, false, 0, false, "", null, null, null, Proxy.newProxyInstance(loader, bridgeCallbackClazzArray, new InvocationHandler() {
                                     @Override
                                     public Object invoke(Object proxy, Method innerMethod, Object[] innerArgs) {
+                                        if (innerMethod.getDeclaringClass() == Object.class) {
+                                            return proxyObjectMethod(proxy, innerMethod, innerArgs);
+                                        }
                                         if (innerArgs.length == 1 && "sendJSONResponse".equals(innerMethod.getName())) {
                                             try {
                                                 synchronized (rpcEntity) {
@@ -314,7 +342,7 @@ public class NewRpcBridge implements RpcBridge {
                                                         rpcEntity.notifyAll();
                                                     }
                                                 }
-                                            } catch (Exception e) {
+                                            } catch (Throwable e) {
                                                 rpcEntity.setError();
                                                 Log.error("new rpc response | id: " + id + " | method: " + method + " err:");
                                                 Log.printStackTrace(e);
